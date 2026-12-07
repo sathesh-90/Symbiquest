@@ -14,9 +14,8 @@ def landing(request):
     return render(request, "landing.html")
 
 
-@require_GET
-def health(request):
-    """Liveness/readiness probe for the hosting platform."""
+def health_response() -> JsonResponse:
+    """Liveness/readiness probe for the hosting platform (see config/middleware.py)."""
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1")
@@ -24,3 +23,8 @@ def health(request):
         logger.exception("Health check: database unavailable")
         return JsonResponse({"status": "error", "database": "unavailable"}, status=503)
     return JsonResponse({"status": "ok", "database": "ok"})
+
+
+@require_GET
+def health(request):
+    return health_response()

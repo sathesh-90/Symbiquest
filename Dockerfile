@@ -10,7 +10,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOME=/home/app
 
 WORKDIR /app
-RUN useradd --create-home --uid 1000 app
+# /app is created by root; the unprivileged user must own it to create staticfiles/ during the build.
+RUN useradd --create-home --uid 1000 app && chown app:app /app
 
 COPY requirements.txt .
 RUN pip install -r requirements.txt
@@ -29,10 +30,10 @@ RUN DEBUG=false SECRET_KEY=build-only-not-secret python manage.py collectstatic 
 USER root
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/', timeout=4).status == 200 else 1)"
+  CMD python -c "import os,urllib.request,sys; p=os.environ.get('PORT','8000'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/health/', timeout=4).status == 200 else 1)"
 
 ENTRYPOINT ["docker-entrypoint.sh"]
+# Listens on $PORT (Render sets it, usually 10000), or 8000 when it isn't set (docker compose).
 # One worker process on purpose: Chroma's local store and SQLite are not safe with
 # several processes writing at once. Threads still serve requests concurrently.
-CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", \
-     "--workers", "1", "--threads", "8", "--timeout", "120", "--access-logfile", "-"]
+CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 1 --threads 8 --timeout 120 --access-logfile -"]

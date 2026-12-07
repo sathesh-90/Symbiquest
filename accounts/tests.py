@@ -189,6 +189,10 @@ class AccountTests(TestCase):
         self.assertEqual(admin.role, User.Role.ADMIN)
         self.assertTrue(admin.is_admin_role)
 
+    def test_health_probe_accepts_internal_host_but_other_pages_do_not(self):
+        self.assertEqual(self.client.get("/health/", HTTP_HOST="10.214.3.7:10000").status_code, 200)
+        self.assertEqual(self.client.get("/", HTTP_HOST="10.214.3.7:10000").status_code, 400)
+
     def test_pages_render(self):
         for name in ("landing", "accounts:login", "accounts:register"):
             with self.subTest(name=name):
