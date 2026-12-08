@@ -107,6 +107,10 @@ DATABASES = {
         conn_health_checks=True,  # hosted Postgres (Neon, Supabase) closes idle connections
     )
 }
+if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
+    # Requests and background indexing write from several threads: wait for the lock instead of
+    # failing with "database is locked", and take it up front so transactions never deadlock.
+    DATABASES["default"].setdefault("OPTIONS", {}).update({"timeout": 20, "transaction_mode": "IMMEDIATE"})
 # Only for `manage.py transfer_to_database`: the database your data is copied INTO.
 # Never used by the running app, and never added during tests.
 TRANSFER_TARGET_DATABASE_URL = env("TRANSFER_TARGET_DATABASE_URL")

@@ -225,3 +225,82 @@ class EvalScoringTests(SimpleTestCase):
         case = {"expected_status": "not_found"}
         self.assertTrue(score(case, self.make("not_found", "", None))["passed"])
         self.assertFalse(score(case, self.make("answered", "Fees are 1 lakh.", "X"))["passed"])
+
+
+class IndexStatusTests(IsolatedStorageTestCase):
+    """Admin dashboard and Chat agree on what is indexed, at every stage."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = User.objects.create_user("admin", "a@example.com", "pw-123456789", role=User.Role.ADMIN)
+        self.user = User.objects.create_user("u", "u@example.com", "pw-123456789")
+
+    def chat_page(self):
+        return self.client.get(reverse("assistant:chat")).content.decode()
+
+    def status(self):
+        return self.client.get(reverse("assistant:api-index-status")).json()
+
+    def test_upload_to_cited_answer(self):
+        """The whole flow: upload -> extract -> chunk -> embed -> store -> Chat answers with citations."""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        from documents.models import DocumentChunk, VectorEntry
+        from documents.testing import SAMPLE_POLICIES
+
+        self.client.force_login(self.user)
+        self.assertEqual(self.status(), {"has_documents": False, "indexing": False})
+        self.assertIn("No policy documents are indexed yet", self.chat_page())
+
+        self.client.force_login(self.admin)
+        upload = SimpleUploadedFile("policies.txt", SAMPLE_POLICIES.encode(), content_type="text/plain")
+        self.client.post(reverse("documents:list"), {"file": upload, "title": "Policies", "visibility": "all"})
+        document = Document.objects.get()
+        self.assertEqual(document.status, Document.Status.READY)
+        self.assertGreater(document.chunk_count, 0)
+        self.assertEqual(DocumentChunk.objects.filter(document=document).count(), document.chunk_count)
+        with override_settings(VECTOR_STORE_BACKEND="database"):
+            from documents.vectorstore import get_vector_store
+
+            get_vector_store.cache_clear()
+            self.client.post(reverse("documents:reprocess", args=[document.pk]), HTTP_ACCEPT="application/json")
+            self.assertEqual(VectorEntry.objects.filter(document=document).count(), document.chunk_count)
+
+            self.client.force_login(self.user)
+            self.assertEqual(self.status(), {"has_documents": True, "indexing": False})
+            self.assertNotIn('id="index-banner"', self.chat_page())
+            response = self.client.post(reverse("assistant:api-ask"),
+                                        {"question": "Is non-vegetarian food served to children at lunch?"},
+                                        content_type="application/json")
+            get_vector_store.cache_clear()
+        message = response.json()["message"]
+        self.assertEqual(message["status"], "answered")
+        self.assertTrue(message["citations"])
+        self.assertEqual(message["citations"][0]["document"], "Policies")
+
+    def test_reindex_in_progress_keeps_chat_answering(self):
+        """The reported bug: dashboard said Processing while Chat said nothing was indexed."""
+        document = self.ingest()
+        Document.objects.filter(pk=document.pk).update(status=Document.Status.PROCESSING)
+        self.client.force_login(self.user)
+        self.assertEqual(self.status(), {"has_documents": True, "indexing": True})
+        self.assertNotIn("No policy documents are indexed yet", self.chat_page())
+        self.assertTrue(rag.retrieve("non-vegetarian food"))
+
+    def test_first_upload_still_indexing(self):
+        from documents import services
+        from documents.testing import SAMPLE_POLICIES
+
+        services.create_document(name="p.txt", data=SAMPLE_POLICIES.encode())  # pending, not yet embedded
+        self.client.force_login(self.user)
+        self.assertEqual(self.status(), {"has_documents": False, "indexing": True})
+        page = self.chat_page()
+        self.assertIn("being indexed", page)
+        self.assertIn("data-indexing", page)
+
+    def test_failed_document_is_not_searchable(self):
+        document = self.ingest()
+        Document.objects.filter(pk=document.pk).update(status=Document.Status.FAILED, embedding_model="")
+        self.client.force_login(self.user)
+        self.assertEqual(self.status(), {"has_documents": False, "indexing": False})
+        self.assertEqual(rag.retrieve("non-vegetarian food"), [])

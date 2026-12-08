@@ -46,6 +46,7 @@ This string contains a password. Treat it like an API key: don't paste it into c
 
 - **Database changes apply automatically on start** (`RUN_MIGRATIONS=true`), because the free plan has no shell.
 - **Documents uploaded on Render keep working for answers** (their text and vectors are in PostgreSQL), but their files are wiped on restart, so **Re-index** only works for the bundled policy booklet. Add other important PDFs to the `data/` folder in the repository.
+- **Indexing runs in the background and shows live progress** on the Documents page ("Embedding 120 of 245 chunks"). On the free plan's 0.1 CPU, the 107-page booklet takes about 10 minutes. While a document is re-indexed, Chat keeps answering from its previous index. If the server restarts mid-way (deploy, running out of memory, sleep), indexing restarts by itself when the server comes back. In the Render logs, look for `Indexing document`, `Indexed document … chunks`, `Resuming interrupted indexing` and any `Document … failed` line.
 - **Your local app is unchanged.** Without `DATABASE_URL`, it still uses `db.sqlite3` and Chroma. Changes made on the live site don't flow back to `db.sqlite3`.
 - **Free-tier limits to watch:** Neon's storage cap (far more than this app needs) and Render's monthly free hours. Check each dashboard.
 

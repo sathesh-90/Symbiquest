@@ -8,6 +8,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME=/home/app
+# Indexing runs in a background thread; glibc gives each thread its own memory arena, which
+# fragments badly under the embedding model. Two arenas keep the process well within 512 MB.
+ENV MALLOC_ARENA_MAX=2
 
 WORKDIR /app
 # /app is created by root; the unprivileged user must own it to create staticfiles/ during the build.

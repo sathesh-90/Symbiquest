@@ -4,12 +4,14 @@ from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.db import transaction
 from django.contrib import messages
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from rest_framework import status
 from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 
+from documents import services as document_services
 from documents.models import Document
 
 from . import rag, tools
@@ -26,6 +28,26 @@ class ToolsThrottle(UserRateThrottle):
     scope = "tools"
 
 
+def _searchable_documents():
+    try:
+        signature = rag.get_llm().embedding_signature
+    except rag.LLMError:
+        return Document.objects.none()
+    return Document.searchable(signature)
+
+
+def _index_state(user) -> dict:
+    """What Chat can answer from right now, for this user (same rules as retrieval)."""
+    document_services.resume_interrupted()  # a restart must not leave indexing stalled
+    visible = Document.allowed_visibilities(user)
+    return {
+        "has_documents": _searchable_documents().filter(visibility__in=visible).exists(),
+        "indexing": Document.objects.filter(
+            status__in=[Document.Status.PENDING, Document.Status.PROCESSING], visibility__in=visible
+        ).exists(),
+    }
+
+
 @login_required
 def chat(request, session_id=None):
     sessions = request.user.chat_sessions.all()[:50]
@@ -37,6 +59,7 @@ def chat(request, session_id=None):
             # Same message for "missing" and "not yours", so other users' chats can't be probed.
             messages.info(request, "That conversation isn't available in your account, so a new one has been started.")
             return redirect("assistant:chat")
+    state = _index_state(request.user)
     return render(
         request,
         "assistant/chat.html",
@@ -44,13 +67,18 @@ def chat(request, session_id=None):
             "sessions": sessions,
             "active": active,
             "messages_json": [m.as_dict() for m in active.messages.all()] if active else [],
-            "has_documents": Document.objects.filter(
-                status=Document.Status.READY, visibility__in=Document.allowed_visibilities(request.user)
-            ).exists(),
+            "has_documents": state["has_documents"],
+            "documents_indexing": state["indexing"],
             "web_search_enabled": tools.web_search_enabled(),
             "max_question_chars": settings.RAG["MAX_QUESTION_CHARS"],
         },
     )
+
+
+@login_required
+def index_status(request):
+    """Polled by the chat page while documents are indexing, so it updates without a reload."""
+    return JsonResponse(_index_state(request.user))
 
 
 @api_view(["POST"])

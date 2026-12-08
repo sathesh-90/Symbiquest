@@ -1,11 +1,13 @@
 import logging
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 from django.conf import settings
 from django.db import models
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
+from django.utils import timezone
 
 logger = logging.getLogger("suchitra")
 
@@ -44,12 +46,72 @@ class Document(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     processed_at = models.DateTimeField(null=True, blank=True)
+    # Live progress of the current indexing run (chunks embedded out of chunks to embed).
+    progress_done = models.PositiveIntegerField(default=0)
+    progress_total = models.PositiveIntegerField(default=0)
 
     class Meta:
         ordering = ["-created_at"]
 
+    # Indexing touches `updated_at` after every small embedding batch (seconds apart). A busy
+    # document silent for this long lost its worker (server restart, out of memory, sleep)
+    # and is resumed automatically (services.resume_interrupted).
+    STALE_AFTER = timedelta(minutes=3)
+
     def __str__(self) -> str:
         return self.title
+
+    @property
+    def is_busy(self) -> bool:
+        return self.status in (self.Status.PENDING, self.Status.PROCESSING)
+
+    @property
+    def is_stuck(self) -> bool:
+        return self.is_busy and self.updated_at < timezone.now() - self.STALE_AFTER
+
+    @property
+    def progress_label(self) -> str:
+        """What a busy document is doing right now, for the dashboard."""
+        if self.status == self.Status.PENDING:
+            return "Waiting to start"
+        if self.status != self.Status.PROCESSING:
+            return ""
+        if not self.progress_total:
+            return "Reading and chunking the file"
+        if self.progress_done >= self.progress_total:
+            return "Saving the index"
+        return f"Embedding {self.progress_done} of {self.progress_total} chunks"
+
+    @property
+    def progress_percent(self) -> int:
+        if not self.progress_total:
+            return 0
+        return min(100, round(100 * self.progress_done / self.progress_total))
+
+    def status_dict(self) -> dict:
+        """Everything the dashboard needs to redraw this document's row."""
+        return {
+            "id": self.pk,
+            "status": self.status,
+            "status_label": self.get_status_display(),
+            "busy": self.is_busy,
+            "progress_label": self.progress_label,
+            "progress_percent": self.progress_percent,
+            "serving_previous": self.is_busy and bool(self.embedding_model),
+            "error_message": self.error_message,
+            "page_count": self.page_count,
+            "chunk_count": self.chunk_count,
+        }
+
+    @classmethod
+    def searchable(cls, embedding_signature: str):
+        """Documents whose index can answer questions now. A document being re-indexed keeps
+        serving its previous index until the new one is swapped in; a new upload has no
+        `embedding_model` yet, and a failed one has it cleared, so neither matches."""
+        return cls.objects.filter(
+            status__in=[cls.Status.READY, cls.Status.PENDING, cls.Status.PROCESSING],
+            embedding_model=embedding_signature,
+        )
 
     @staticmethod
     def allowed_visibilities(user) -> list[str]:

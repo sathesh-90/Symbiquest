@@ -153,9 +153,9 @@ def bm25_scores(query: str, docs: list[tuple[int, str]], k1: float = 1.5, b: flo
 def index_problem() -> str | None:
     """Why nothing can be answered right now (for CLI preflights), or None if the index is usable."""
     signature = get_llm().embedding_signature  # may raise LLMError: callers report it
-    ready = Document.objects.filter(status=Document.Status.READY)
-    if ready.filter(embedding_model=signature).exists():
+    if Document.searchable(signature).exists():
         return None
+    ready = Document.objects.filter(status=Document.Status.READY)
     reindex = 'python manage.py ingest_document "data/Suchitra Academy Policies (REVISED).pdf" --replace'
     if ready.exists():
         other = ready.values_list("embedding_model", flat=True).first() or "an older setup"
@@ -170,7 +170,7 @@ def index_problem() -> str | None:
 def _visible_chunks(user):
     # Only documents embedded with the current model: their vectors live in the active collection.
     qs = DocumentChunk.objects.filter(
-        document__status=Document.Status.READY, document__embedding_model=get_llm().embedding_signature
+        document__in=Document.searchable(get_llm().embedding_signature)
     ).select_related("document")
     if user is not None:
         qs = qs.filter(document__visibility__in=Document.allowed_visibilities(user))

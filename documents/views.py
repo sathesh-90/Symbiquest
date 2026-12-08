@@ -2,6 +2,7 @@
 import logging
 
 from django.contrib import messages
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
 from rest_framework import status
@@ -49,6 +50,15 @@ def _ingest(request, upload, title, visibility) -> Document:
     return document
 
 
+def _wants_json(request) -> bool:
+    return "application/json" in request.headers.get("Accept", "")
+
+
+def _busy_elsewhere(document: Document) -> bool:
+    """Being indexed right now (here, or by another live process that is still reporting progress)."""
+    return services.is_active_here(document.pk) or (document.is_busy and not document.is_stuck)
+
+
 @admin_required
 @require_http_methods(["GET", "POST"])
 def document_list(request):
@@ -62,13 +72,26 @@ def document_list(request):
         else:
             messages.success(request, f"“{document.title}” uploaded. Indexing has started.")
             return redirect("documents:list")
+    services.resume_interrupted()
     return render(request, "documents/list.html", {"form": form, "documents": Document.objects.all()})
+
+
+@admin_required
+@require_http_methods(["GET"])
+def document_status(request):
+    """Live status of every document, polled by the dashboard while anything is indexing.
+    Also restarts indexing orphaned by a server restart, so nothing stays "processing"."""
+    services.resume_interrupted()
+    return JsonResponse({"documents": [d.status_dict() for d in Document.objects.all()]})
 
 
 @admin_required
 @require_POST
 def document_delete(request, pk):
     document = get_object_or_404(Document, pk=pk)
+    if _busy_elsewhere(document):
+        messages.warning(request, "This document is still being indexed. Delete it once indexing finishes.")
+        return redirect("documents:list")
     title = document.title
     document.delete()  # post_delete signal removes the file and vectors
     messages.success(request, f"“{title}” deleted.")
@@ -79,13 +102,16 @@ def document_delete(request, pk):
 @require_POST
 def document_reprocess(request, pk):
     document = get_object_or_404(Document, pk=pk)
-    if document.status == Document.Status.PROCESSING:
-        messages.warning(request, "This document is already being processed.")
+    if _busy_elsewhere(document):
+        started, message = False, "This document is already being indexed."
     else:
-        document.status = Document.Status.PENDING
-        document.save(update_fields=["status", "updated_at"])
-        services.schedule_processing(document)
-        messages.success(request, f"Re-indexing “{document.title}”.")
+        started = services.schedule_processing(document)
+        message = f"Re-indexing “{document.title}” started." if started else "This document is already being indexed."
+    if _wants_json(request):
+        document.refresh_from_db()
+        return JsonResponse({"started": started, "message": message, "document": document.status_dict()},
+                            status=202 if started else 409)
+    (messages.success if started else messages.warning)(request, message)
     return redirect("documents:list")
 
 

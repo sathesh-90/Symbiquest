@@ -23,6 +23,7 @@ import math
 import re
 from abc import ABC, abstractmethod
 from functools import lru_cache
+from pathlib import Path
 from typing import Sequence
 
 from django.conf import settings
@@ -142,22 +143,67 @@ class LocalEmbedder(Embedder):
     # chat model's refusal handles near misses.
     default_threshold = 0.25
 
-    def __init__(self) -> None:
-        try:
-            from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+    MAX_TOKENS = 256
+    BATCH = 4  # measured: 4 peaks ~285 MB on the 107-page PDF, 8 ~370 MB, at the same CPU cost
 
-            self._fn = ONNXMiniLM_L6_V2()
-        except Exception as exc:  # noqa: BLE001
+    # The model files ChromaDB downloads (and the Docker image bakes in at build time).
+    MODEL_DIR = Path.home() / ".cache" / "chroma" / "onnx_models" / "all-MiniLM-L6-v2" / "onnx"
+
+    def __init__(self) -> None:
+        # The same model and the same maths as ChromaDB's ONNXMiniLM_L6_V2, so vectors stay
+        # compatible with existing indexes, but run frugally. ChromaDB's wrapper uses ONNX
+        # Runtime's defaults (a memory arena that only grows, one thread per host core) and pads
+        # every input to 256 tokens; indexing a 107-page PDF that way peaked at ~560 MB, over the
+        # 512 MB of a small cloud instance, which killed the server mid-index.
+        try:
+            if not (self.MODEL_DIR / "model.onnx").exists():
+                from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+                ONNXMiniLM_L6_V2()._download_model_if_not_exists()  # one-off ~80 MB download
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+
+            self._tokenizer = Tokenizer.from_file(str(self.MODEL_DIR / "tokenizer.json"))
+            self._tokenizer.enable_truncation(max_length=self.MAX_TOKENS)
+            self._tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")  # to the batch's longest text only
+            options = ort.SessionOptions()
+            options.log_severity_level = 3
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            options.enable_cpu_mem_arena = False
+            options.enable_mem_pattern = False
+            self._session = ort.InferenceSession(
+                str(self.MODEL_DIR / "model.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
+            )
+        except Exception as exc:  # noqa: BLE001 - first use downloads the model; network can fail
             logger.exception("Could not load the local embedding model")
-            raise LLMError("The local embedding model could not be loaded.") from exc
+            raise LLMError("The local embedding model could not be loaded. If this is the first run, check the "
+                           "internet connection: the model (~80 MB) is downloaded once.") from exc
+
+    def _embed_batch(self, texts):
+        import numpy as np
+
+        encoded = self._tokenizer.encode_batch([t or " " for t in texts])
+        ids = np.array([e.ids for e in encoded], dtype=np.int64)
+        mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
+        hidden = self._session.run(
+            None, {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)}
+        )[0]
+        weights = mask[:, :, None].astype(np.float32)
+        pooled = (hidden * weights).sum(axis=1) / np.clip(weights.sum(axis=1), 1e-9, None)  # mean pooling
+        norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+        norms[norms == 0] = 1e-12
+        return (pooled / norms).astype(np.float32).tolist()
 
     def embed(self, texts):
+        vectors: list[list[float]] = []
         try:
-            return [[float(x) for x in vector] for vector in self._fn([t or " " for t in texts])]
-        except Exception as exc:  # noqa: BLE001 - first use downloads the model; network can fail
+            for start in range(0, len(texts), self.BATCH):
+                vectors.extend(self._embed_batch(texts[start : start + self.BATCH]))
+        except Exception as exc:  # noqa: BLE001
             logger.exception("Local embedding failed")
-            raise LLMError("The local embedding model failed. If this is the first run, check the internet "
-                           "connection: the model (~80 MB) is downloaded once.") from exc
+            raise LLMError("The local embedding model failed.") from exc
+        return vectors
 
 
 # --- Shared helpers --------------------------------------------------------------

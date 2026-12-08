@@ -1,10 +1,14 @@
 from unittest import mock
 
+from datetime import timedelta
+from pathlib import Path
+
 from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from accounts.models import User
-from assistant.llm import LLMError
+from assistant.llm import FakeEmbedder, LLMError
 
 from . import processing, services
 from .models import Document, DocumentChunk
@@ -124,6 +128,116 @@ class IngestionTests(IsolatedStorageTestCase):
         self.assertEqual(DocumentChunk.objects.filter(document=document).count(), count)
         self.assertEqual(get_vector_store().count(), count)
 
+    def test_failed_reindex_keeps_previous_index(self):
+        document = self.ingest()
+        count = document.chunk_count
+        with mock.patch("assistant.llm.FakeEmbedder.embed", side_effect=LLMError("provider down")):
+            document = services.process_document(document.pk)
+        self.assertEqual(document.status, Document.Status.READY)
+        self.assertIn("previous index is still in use", document.error_message)
+        self.assertEqual(DocumentChunk.objects.filter(document=document).count(), count)
+        self.assertEqual(get_vector_store().count(), count)
+
+    def test_document_being_reindexed_stays_searchable(self):
+        document = self.ingest()
+        Document.objects.filter(pk=document.pk).update(status=Document.Status.PROCESSING)
+        self.assertTrue(Document.searchable(document.embedding_model).filter(pk=document.pk).exists())
+
+    def test_stale_busy_document_is_stuck(self):
+        document = self.ingest()
+        Document.objects.filter(pk=document.pk).update(status=Document.Status.PROCESSING)
+        document.refresh_from_db()
+        self.assertFalse(document.is_stuck)
+        document.updated_at -= Document.STALE_AFTER * 2
+        self.assertTrue(document.is_stuck)
+
+    def test_progress_is_recorded(self):
+        document = self.ingest()
+        self.assertEqual(document.progress_done, document.chunk_count)
+        self.assertEqual(document.progress_total, document.chunk_count)
+        self.assertEqual(document.status_dict()["status"], "ready")
+
+    def _interrupt(self, document, updated_at):
+        """What a server restart mid-re-index leaves behind: busy, and nobody working on it."""
+        Document.objects.filter(pk=document.pk).update(status=Document.Status.PROCESSING, progress_done=40,
+                                                       progress_total=245, updated_at=updated_at)
+
+    def test_interrupted_indexing_from_a_previous_process_is_resumed(self):
+        document = self.ingest()
+        self._interrupt(document, document.updated_at)
+        with mock.patch.object(services, "_process_started", timezone.now() + timedelta(seconds=1)):
+            self.assertEqual(services.resume_interrupted(), [document.pk])
+        document.refresh_from_db()
+        self.assertEqual(document.status, Document.Status.READY)
+        self.assertEqual(DocumentChunk.objects.filter(document=document).count(), document.chunk_count)
+        self.assertEqual(get_vector_store().count(), document.chunk_count)
+
+    def test_stale_indexing_is_resumed(self):
+        document = self.ingest()
+        self._interrupt(document, timezone.now() - Document.STALE_AFTER * 2)
+        self.assertEqual(services.resume_interrupted(), [document.pk])
+        self.assertEqual(Document.objects.get(pk=document.pk).status, Document.Status.READY)
+
+    def test_live_indexing_is_not_restarted(self):
+        document = self.ingest()
+        self._interrupt(document, timezone.now())  # recent heartbeat: another process is on it
+        self.assertEqual(services.resume_interrupted(), [])
+        self._interrupt(document, timezone.now() - Document.STALE_AFTER * 2)
+        with mock.patch.object(services, "_active", {document.pk}):  # this process is on it
+            self.assertEqual(services.resume_interrupted(), [])
+        self.assertEqual(Document.objects.get(pk=document.pk).status, Document.Status.PROCESSING)
+
+    def test_missing_file_is_restored_from_bundle(self):
+        document = self.ingest()
+        source = Path(self._media) / "bundled-copy.txt"
+        with document.file.open("rb") as handle:
+            source.write_bytes(handle.read())
+        document.file.storage.delete(document.file.name)  # the free plan's disk was wiped
+        with mock.patch.object(services, "bundled_files", return_value={document.sha256: source}):
+            document = services.process_document(document.pk)
+        self.assertEqual(document.status, Document.Status.READY)
+        self.assertEqual(document.error_message, "")
+        self.assertTrue(document.file.storage.exists(document.file.name))
+
+    def test_missing_file_without_bundle_fails_clearly(self):
+        document = services.create_document(name="new.txt", data=SAMPLE_POLICIES.encode())
+        document.file.storage.delete(document.file.name)
+        with mock.patch.object(services, "bundled_files", return_value={}):
+            document = services.process_document(document.pk)
+        self.assertEqual(document.status, Document.Status.FAILED)
+        self.assertIn("upload the file again", document.error_message)
+
+    def test_failed_progress_write_does_not_abort_indexing(self):
+        """Progress is cosmetic: a busy database ("database is locked") must not fail the run."""
+        from django.db import OperationalError
+        from django.db.models import QuerySet
+
+        real_update = QuerySet.update
+
+        def locked_for_progress(qs, **kwargs):
+            if "progress_done" in kwargs and "status" not in kwargs:
+                raise OperationalError("database is locked")
+            return real_update(qs, **kwargs)
+
+        document = services.create_document(name="new.txt", data=SAMPLE_POLICIES.encode())
+        with mock.patch.object(QuerySet, "update", locked_for_progress):
+            document = services.process_document(document.pk)
+        self.assertEqual(document.status, Document.Status.READY)
+        self.assertGreater(document.chunk_count, 0)
+
+    def test_document_deleted_while_indexing(self):
+        document = services.create_document(name="new.txt", data=SAMPLE_POLICIES.encode())
+        real_embed = FakeEmbedder.embed
+
+        def embed_then_delete(self_, texts):
+            Document.objects.filter(pk=document.pk).delete()
+            return real_embed(self_, texts)
+
+        with mock.patch.object(FakeEmbedder, "embed", embed_then_delete):
+            services.schedule_processing(document)  # must not raise
+        self.assertFalse(DocumentChunk.objects.exists())
+        self.assertFalse(services.is_active_here(document.pk))
+
     def test_delete_removes_vectors(self):
         document = self.ingest()
         document.delete()
@@ -188,6 +302,53 @@ class DocumentViewTests(IsolatedStorageTestCase):
         super().setUp()
         self.admin = User.objects.create_user("admin", "admin@example.com", "pw-123456789", role=User.Role.ADMIN)
         self.user = User.objects.create_user("user", "user@example.com", "pw-123456789")
+
+    def test_reindex_starts_immediately_and_reports_json(self):
+        document = self.ingest()
+        self.client.force_login(self.admin)
+        response = self.client.post(reverse("documents:reprocess", args=[document.pk]), HTTP_ACCEPT="application/json")
+        self.assertEqual(response.status_code, 202)
+        body = response.json()
+        self.assertTrue(body["started"])
+        self.assertEqual(body["document"]["status"], "ready")  # inline in tests; a thread in production
+        self.assertEqual(body["document"]["chunk_count"], document.chunk_count)
+
+    def test_reindex_refused_while_indexing(self):
+        document = self.ingest()
+        self.client.force_login(self.admin)
+        Document.objects.filter(pk=document.pk).update(status=Document.Status.PROCESSING)
+        with mock.patch.object(services, "schedule_processing") as schedule:
+            response = self.client.post(reverse("documents:reprocess", args=[document.pk]),
+                                        HTTP_ACCEPT="application/json")
+            schedule.assert_not_called()
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(response.json()["started"])
+
+    def test_reindex_form_post_without_javascript(self):
+        document = self.ingest()
+        self.client.force_login(self.admin)
+        response = self.client.post(reverse("documents:reprocess", args=[document.pk]))
+        self.assertRedirects(response, reverse("documents:list"))
+        self.assertEqual(Document.objects.get(pk=document.pk).status, Document.Status.READY)
+
+    def test_status_endpoint_shows_progress_and_resumes_stalled_indexing(self):
+        document = self.ingest()
+        self.client.force_login(self.admin)
+        Document.objects.filter(pk=document.pk).update(
+            status=Document.Status.PROCESSING, progress_done=8, progress_total=20,
+            updated_at=timezone.now(),
+        )
+        row = self.client.get(reverse("documents:status")).json()["documents"][0]
+        self.assertEqual(row["status"], "processing")
+        self.assertEqual(row["progress_label"], "Embedding 8 of 20 chunks")
+        self.assertEqual(row["progress_percent"], 40)
+        self.assertTrue(row["serving_previous"])
+        Document.objects.filter(pk=document.pk).update(updated_at=timezone.now() - Document.STALE_AFTER * 2)
+        row = self.client.get(reverse("documents:status")).json()["documents"][0]
+        self.assertEqual(row["status"], "ready")
+        self.assertFalse(row["busy"])
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(reverse("documents:status")).status_code, 403)
 
     def test_non_admin_forbidden(self):
         self.client.force_login(self.user)

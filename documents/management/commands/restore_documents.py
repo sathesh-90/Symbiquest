@@ -7,33 +7,23 @@ every restart. Answers don't need the files (text and vectors are in the databas
 
     python manage.py restore_documents
 """
-import hashlib
-
-from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from documents.models import Document
+from documents.services import bundled_files, restore_from_bundle
 
 
 class Command(BaseCommand):
     help = "Restore missing document files from the bundled data/ folder (matched by SHA-256)."
 
     def handle(self, *args, **options):
-        bundled = {}
-        for path in (settings.BASE_DIR / "data").glob("*"):
-            if path.is_file():
-                bundled[hashlib.sha256(path.read_bytes()).hexdigest()] = path
-
+        bundled = bundled_files()
         restored = missing = 0
         for document in Document.objects.all():
             if document.file and document.file.storage.exists(document.file.name):
                 continue
-            source = bundled.get(document.sha256)
-            if source is None:
+            if restore_from_bundle(document, bundled):
+                restored += 1
+            else:
                 missing += 1
-                continue
-            target = settings.MEDIA_ROOT / document.file.name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(source.read_bytes())
-            restored += 1
         self.stdout.write(f"Document files restored: {restored}; not available to restore: {missing}")

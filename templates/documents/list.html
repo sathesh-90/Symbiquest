@@ -10,7 +10,7 @@
         {% include "includes/form_fields.html" %}
         <button class="btn btn-primary w-100" type="submit">Upload and index</button>
       </form>
-      <p class="form-text small mt-3 mb-0">PDF, Word, text or Markdown. Indexing runs in the background; this page refreshes while it does.</p>
+      <p class="form-text small mt-3 mb-0">PDF, Word, text or Markdown. Indexing starts automatically and its progress shows here live. Once a document is Ready, Chat answers from it.</p>
     </div></div>
   </div>
   <div class="col-lg-8">
@@ -21,23 +21,36 @@
         <thead><tr><th>Title</th><th>Status</th><th>Pages</th><th>Chunks</th><th>Visible to</th><th></th></tr></thead>
         <tbody>
         {% for doc in documents %}
-          <tr>
+          <tr data-doc="{{ doc.pk }}">
             <td><div class="fw-medium">{{ doc.title }}</div><div class="text-body-secondary">{{ doc.original_name }} · {{ doc.file_size|filesizeformat }}</div></td>
-            <td>
-              <span class="badge status-{{ doc.status }}" {% if doc.status == 'pending' or doc.status == 'processing' %}data-busy{% endif %}>{{ doc.get_status_display }}</span>
-              {% if doc.error_message %}<div class="text-danger mt-1">{{ doc.error_message }}</div>{% endif %}
+            <td class="doc-status" style="min-width: 12rem">
+              <span class="badge status-{{ doc.status }}" data-role="badge">{{ doc.get_status_display }}</span>
+              <div class="mt-1 {% if not doc.is_busy %}d-none{% endif %}" data-role="progress">
+                <div class="text-body-secondary" data-role="progress-label">{{ doc.progress_label }}</div>
+                <div class="progress mt-1" style="height: .4rem" role="progressbar" aria-label="Indexing progress"
+                     aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ doc.progress_percent }}">
+                  <div class="progress-bar progress-bar-striped progress-bar-animated" data-role="bar" style="width: {{ doc.progress_percent }}%"></div>
+                </div>
+              </div>
+              <div class="text-body-secondary mt-1 {% if not doc.is_busy or not doc.embedding_model %}d-none{% endif %}" data-role="previous">The previous index keeps answering questions until this finishes.</div>
+              <div class="text-danger mt-1 {% if not doc.error_message %}d-none{% endif %}" data-role="error">{{ doc.error_message }}</div>
             </td>
-            <td>{{ doc.page_count|default:"–" }}</td>
-            <td>{{ doc.chunk_count }}</td>
+            <td data-role="pages">{{ doc.page_count|default:"–" }}</td>
+            <td data-role="chunks">{{ doc.chunk_count }}</td>
             <td>{{ doc.get_visibility_display }}</td>
             <td class="text-end text-nowrap">
-              <form method="post" action="{% url 'documents:reprocess' doc.pk %}" class="d-inline">{% csrf_token %}
-                <button class="btn btn-sm btn-outline-secondary" type="submit">Re-index</button>
-              </form>
-              <form method="post" action="{% url 'documents:delete' doc.pk %}" class="d-inline"
-                    onsubmit="return confirm('Delete this document and its index? This cannot be undone.');">{% csrf_token %}
-                <button class="btn btn-sm btn-outline-danger" type="submit">Delete</button>
-              </form>
+              <span class="text-body-secondary {% if not doc.is_busy %}d-none{% endif %}" data-role="busy">
+                <span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>Indexing…
+              </span>
+              <span class="{% if doc.is_busy %}d-none{% endif %}" data-role="actions">
+                <form method="post" action="{% url 'documents:reprocess' doc.pk %}" class="d-inline" data-role="reindex">{% csrf_token %}
+                  <button class="btn btn-sm btn-outline-secondary" type="submit">Re-index</button>
+                </form>
+                <form method="post" action="{% url 'documents:delete' doc.pk %}" class="d-inline"
+                      onsubmit="return confirm('Delete this document and its index? This cannot be undone.');">{% csrf_token %}
+                  <button class="btn btn-sm btn-outline-danger" type="submit">Delete</button>
+                </form>
+              </span>
             </td>
           </tr>
         {% endfor %}
@@ -51,8 +64,91 @@
 </div>
 {% endblock %}
 {% block scripts %}
+<div class="toast-container position-fixed bottom-0 end-0 p-3" id="doc-toasts" aria-live="polite"></div>
 <script>
-  // Refresh while any document is still being indexed.
-  if (document.querySelector("[data-busy]")) setTimeout(() => window.location.reload(), 4000);
+(() => {
+  // Live status: poll while any document is queued or indexing, redraw rows in place.
+  const statusUrl = "{% url 'documents:status' %}";
+  const rows = () => document.querySelectorAll("tr[data-doc]");
+  const part = (row, role) => row.querySelector(`[data-role="${role}"]`);
+  const toggle = (el, show) => el && el.classList.toggle("d-none", !show);
+  let timer = null;
+  let lastStatus = {};
+  rows().forEach((row) => { lastStatus[row.dataset.doc] = part(row, "badge").textContent.trim().toLowerCase(); });
+
+  function notify(text, kind) {
+    const box = document.createElement("div");
+    box.className = `alert alert-${kind} shadow-sm mb-2`;
+    box.textContent = text;
+    document.getElementById("doc-toasts").appendChild(box);
+    setTimeout(() => box.remove(), 6000);
+  }
+
+  function render(d) {
+    const row = document.querySelector(`tr[data-doc="${d.id}"]`);
+    if (!row) return;
+    const badge = part(row, "badge");
+    badge.className = `badge status-${d.status}`;
+    badge.textContent = d.status_label;
+    toggle(part(row, "progress"), d.busy);
+    part(row, "progress-label").textContent = d.progress_label;
+    part(row, "bar").style.width = `${d.progress_percent}%`;
+    part(row, "bar").parentElement.setAttribute("aria-valuenow", d.progress_percent);
+    toggle(part(row, "previous"), d.serving_previous);
+    part(row, "error").textContent = d.error_message;
+    toggle(part(row, "error"), !!d.error_message);
+    part(row, "pages").textContent = d.page_count ?? "–";
+    part(row, "chunks").textContent = d.chunk_count;
+    toggle(part(row, "busy"), d.busy);
+    toggle(part(row, "actions"), !d.busy);
+    const before = lastStatus[d.id];
+    if (before && before !== d.status && !d.busy) {
+      const title = row.querySelector(".fw-medium").textContent;
+      if (d.status === "ready" && !d.error_message) notify(`“${title}” is indexed and available in Chat.`, "success");
+      else notify(`“${title}”: ${d.error_message || "indexing failed."}`, "danger");
+    }
+    lastStatus[d.id] = d.status;
+  }
+
+  async function poll() {
+    timer = null;
+    try {
+      const response = await fetch(statusUrl, { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(response.status);
+      const data = await response.json();
+      data.documents.forEach(render);
+      if (data.documents.some((d) => d.busy)) schedule(2000);
+    } catch (err) {
+      schedule(5000);  // server busy or restarting: keep trying
+    }
+  }
+  function schedule(ms) { if (!timer) timer = setTimeout(poll, ms); }
+
+  // Re-index without leaving the page: starts at once, then progress streams in.
+  document.querySelectorAll('form[data-role="reindex"]').forEach((form) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = form.querySelector("button");
+      button.disabled = true;
+      button.textContent = "Starting…";
+      try {
+        const response = await fetch(form.action, {
+          method: "POST", body: new FormData(form), headers: { Accept: "application/json" },
+        });
+        const data = await response.json();
+        render(data.document);
+        if (!data.started) notify(data.message, "warning");
+      } catch (err) {
+        notify("Could not start re-indexing. Please try again.", "danger");
+      } finally {
+        button.disabled = false;
+        button.textContent = "Re-index";
+        schedule(1000);
+      }
+    });
+  });
+
+  if (Object.values(lastStatus).some((s) => s === "pending" || s === "processing")) schedule(1000);
+})();
 </script>
 {% endblock %}
